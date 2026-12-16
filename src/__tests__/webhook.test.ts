@@ -6,7 +6,13 @@
  * posts a fixture payload, then queries D1 to verify the expected rows.
  */
 import { describe, it, expect } from "vitest";
-import { SELF, env as rawEnv } from "cloudflare:test";
+import {
+  SELF,
+  env as rawEnv,
+  createExecutionContext,
+  waitOnExecutionContext,
+} from "cloudflare:test";
+import worker from "../index";
 import type { Env } from "../types";
 import { setupDb } from "./helpers";
 
@@ -66,6 +72,63 @@ describe("POST /webhook — authentication", () => {
     expect(res.status).toBe(200);
     const body = await res.json<{ ok: boolean }>();
     expect(body.ok).toBe(true);
+  });
+
+  it("returns 503 and writes nothing when no secret is configured", async () => {
+    await setupDb(env.DB);
+    await env.DB.prepare("DELETE FROM agents").run();
+    await env.INDEXER_KV.delete("webhook_secret");
+    for (const token of [undefined, "anything"]) {
+      const res = await postWebhook(applyIdentityFixture, token);
+      expect(res.status).toBe(503);
+    }
+    const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM agents").first<{ n: number }>();
+    expect(row?.n).toBe(0);
+  });
+
+  describe("CHAINHOOK_SECRET worker secret", () => {
+    const ENV_SECRET = "env-chainhook-secret";
+
+    async function postWithEnvSecret(token?: string): Promise<Response> {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token !== undefined) headers["Authorization"] = `Bearer ${token}`;
+      const req = new Request(WEBHOOK_URL, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(applyIdentityFixture),
+      });
+      const ctx = createExecutionContext();
+      // A plain object, not Object.create(env): assigning through a prototype that
+      // is the test env proxy would set CHAINHOOK_SECRET on the shared env.
+      // No LOGS: the test stub is not an RPC entrypoint, so the logger uses console.
+      const envWithSecret: Env = {
+        DB: env.DB,
+        INDEXER_KV: env.INDEXER_KV,
+        CHAINHOOK_SECRET: ENV_SECRET,
+      };
+      const res = await worker.fetch(req, envWithSecret, ctx);
+      await waitOnExecutionContext(ctx);
+      return res;
+    }
+
+    it("accepts the CHAINHOOK_SECRET token with no KV key set", async () => {
+      await setupDb(env.DB);
+      await env.INDEXER_KV.delete("webhook_secret");
+      expect((await postWithEnvSecret(ENV_SECRET)).status).toBe(200);
+    });
+
+    it("rejects a missing or wrong token when only CHAINHOOK_SECRET is set", async () => {
+      await setupDb(env.DB);
+      await env.INDEXER_KV.delete("webhook_secret");
+      expect((await postWithEnvSecret()).status).toBe(401);
+      expect((await postWithEnvSecret("wrong-secret")).status).toBe(401);
+    });
+
+    it("prefers CHAINHOOK_SECRET over the KV key when both are set", async () => {
+      await setup();
+      expect((await postWithEnvSecret(TEST_SECRET)).status).toBe(401);
+      expect((await postWithEnvSecret(ENV_SECRET)).status).toBe(200);
+    });
   });
 });
 

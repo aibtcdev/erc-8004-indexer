@@ -49,6 +49,8 @@ export interface Env {
   ENVIRONMENT?: string;
   // Admin token for lens management endpoints (POST /lenses, PUT /lenses/:lens)
   ADMIN_TOKEN?: string;
+  // Bearer token Chainhooks sends on webhook deliveries (wrangler secret put CHAINHOOK_SECRET)
+  CHAINHOOK_SECRET?: string;
   // Hiro API key — used by the scheduled handler for chainhook health checks
   HIRO_API_KEY?: string;
 }
