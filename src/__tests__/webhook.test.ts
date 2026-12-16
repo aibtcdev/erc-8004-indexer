@@ -74,6 +74,22 @@ describe("POST /webhook — authentication", () => {
     expect(body.ok).toBe(true);
   });
 
+  it("accepts the secret in an x-chainhook-consumer-secret header", async () => {
+    await setup();
+    const send = (value: string) =>
+      SELF.fetch(WEBHOOK_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-chainhook-consumer-secret": value,
+        },
+        body: JSON.stringify(applyIdentityFixture),
+      });
+    expect((await send("wrong-secret")).status).toBe(401);
+    expect((await send(`Bearer ${TEST_SECRET}`)).status).toBe(401);
+    expect((await send(TEST_SECRET)).status).toBe(200);
+  });
+
   it("returns 503 and writes nothing when no secret is configured", async () => {
     await setupDb(env.DB);
     await env.DB.prepare("DELETE FROM agents").run();

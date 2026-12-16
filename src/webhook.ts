@@ -1,7 +1,8 @@
 /**
  * POST /webhook — Chainhooks 2.0 event receiver.
  *
- * Authentication: Bearer token compared against the CHAINHOOK_SECRET worker
+ * Authentication: the consumer secret, sent as `Authorization: Bearer <secret>`
+ * or as `x-chainhook-consumer-secret: <secret>`, compared against the CHAINHOOK_SECRET worker
  * secret (the one CLAUDE.md and scripts/rotate-secret.ts say to set), or, if
  * that is unset, against "webhook_secret" in INDEXER_KV. With neither set the
  * route refuses every request with 503: an unauthenticated webhook would let
@@ -99,11 +100,17 @@ export async function webhookRoute(
   const logger = c.var.logger;
   const startMs = Date.now();
 
-  // --- 1. Bearer token authentication ---
+  // --- 1. Consumer secret authentication ---
+  // Hiro documents two carriers for the Chainhooks consumer secret:
+  // `Authorization: Bearer <secret>` (https://docs.hiro.so/en/tools/chainhooks/secrets)
+  // and a raw `x-chainhook-consumer-secret` header
+  // (https://docs.hiro.so/apis/chainhooks-api/usage, "Webhook Security").
+  // Accept either, so a valid delivery is not refused whichever one is sent.
   const authHeader = c.req.header("Authorization");
-  const token = authHeader?.startsWith("Bearer ")
+  const bearer = authHeader?.startsWith("Bearer ")
     ? authHeader.slice(7)
     : null;
+  const consumerHeader = c.req.header("x-chainhook-consumer-secret") ?? null;
 
   const secret =
     c.env.CHAINHOOK_SECRET || (await c.env.INDEXER_KV.get("webhook_secret"));
@@ -116,9 +123,14 @@ export async function webhookRoute(
     return c.json({ error: "Webhook secret not configured" }, 503);
   }
 
-  if (!token || !(await tokensMatch(token, secret))) {
+  const authorised =
+    (bearer !== null && (await tokensMatch(bearer, secret))) ||
+    (consumerHeader !== null && (await tokensMatch(consumerHeader, secret)));
+
+  if (!authorised) {
     logger.error("webhookRoute: unauthorized request", {
-      hasToken: !!token,
+      hasBearer: bearer !== null,
+      hasConsumerHeader: consumerHeader !== null,
       path: "auth",
     });
     return c.json({ error: "Unauthorized" }, 401);
