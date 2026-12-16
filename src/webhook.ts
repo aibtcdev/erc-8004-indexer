@@ -1,9 +1,12 @@
 /**
  * POST /webhook — Chainhooks 2.0 event receiver.
  *
- * Authentication: Bearer token compared against "webhook_secret" in INDEXER_KV.
- * If the KV key is absent (not yet configured), the request is allowed through
- * with a warning log to simplify initial setup.
+ * Authentication: the consumer secret, sent as `Authorization: Bearer <secret>`
+ * or as `x-chainhook-consumer-secret: <secret>`, compared against the CHAINHOOK_SECRET worker
+ * secret (the one CLAUDE.md and scripts/rotate-secret.ts say to set), or, if
+ * that is unset, against "webhook_secret" in INDEXER_KV. With neither set the
+ * route refuses every request with 503: an unauthenticated webhook would let
+ * anyone write agents, feedback and validations into the index.
  *
  * Processing order:
  *   1. Auth check
@@ -78,34 +81,59 @@ async function upsertSyncState(
 // Webhook route handler
 // ============================================================
 
+/**
+ * Compares two strings in constant time by hashing both first, so neither the
+ * length nor the position of the first differing byte leaks through timing.
+ */
+async function tokensMatch(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  return crypto.subtle.timingSafeEqual(ha, hb);
+}
+
 export async function webhookRoute(
   c: Context<{ Bindings: Env; Variables: AppVariables }>
 ): Promise<Response> {
   const logger = c.var.logger;
   const startMs = Date.now();
 
-  // --- 1. Bearer token authentication ---
+  // --- 1. Consumer secret authentication ---
+  // Hiro documents two carriers for the Chainhooks consumer secret:
+  // `Authorization: Bearer <secret>` (https://docs.hiro.so/en/tools/chainhooks/secrets)
+  // and a raw `x-chainhook-consumer-secret` header
+  // (https://docs.hiro.so/apis/chainhooks-api/usage, "Webhook Security").
+  // Accept either, so a valid delivery is not refused whichever one is sent.
   const authHeader = c.req.header("Authorization");
-  const token = authHeader?.startsWith("Bearer ")
+  const bearer = authHeader?.startsWith("Bearer ")
     ? authHeader.slice(7)
     : null;
+  const consumerHeader = c.req.header("x-chainhook-consumer-secret") ?? null;
 
-  const secret = await c.env.INDEXER_KV.get("webhook_secret");
+  const secret =
+    c.env.CHAINHOOK_SECRET || (await c.env.INDEXER_KV.get("webhook_secret"));
 
-  if (secret !== null) {
-    // Secret is configured — enforce it
-    if (!token || token !== secret) {
-      logger.error("webhookRoute: unauthorized request", {
-        hasToken: !!token,
-        path: "auth",
-      });
-      return c.json({ error: "Unauthorized" }, 401);
-    }
-  } else {
-    // No secret configured yet — allow but log a warning
-    logger.warn(
-      "webhookRoute: webhook_secret not set in INDEXER_KV, allowing request"
+  if (!secret) {
+    logger.error(
+      "webhookRoute: no webhook secret configured (CHAINHOOK_SECRET or KV webhook_secret), refusing request",
+      { path: "auth" }
     );
+    return c.json({ error: "Webhook secret not configured" }, 503);
+  }
+
+  const authorised =
+    (bearer !== null && (await tokensMatch(bearer, secret))) ||
+    (consumerHeader !== null && (await tokensMatch(consumerHeader, secret)));
+
+  if (!authorised) {
+    logger.error("webhookRoute: unauthorized request", {
+      hasBearer: bearer !== null,
+      hasConsumerHeader: consumerHeader !== null,
+      path: "auth",
+    });
+    return c.json({ error: "Unauthorized" }, 401);
   }
 
   // --- 2. Parse body ---
